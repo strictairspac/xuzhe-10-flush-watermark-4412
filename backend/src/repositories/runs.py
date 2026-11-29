@@ -3,7 +3,7 @@ from sqlalchemy import and_, or_, select
 from src.constants import Action, LEASE_MS, MAX_ATTEMPTS, Status
 from src.database import engine
 from src.encoding import checksum, new_id, now_ms
-from src.models import inputs, results, runs
+from src.models import inputs, published, results, revisions, runs
 from src.repositories.audit import record
 
 
@@ -43,7 +43,16 @@ def claim_next():
         connection.execute(runs.update().where(runs.c.id == row["id"]).values(
             status=Status.RUNNING, attempts=row["attempts"] + 1, claim=claim, lease_at_ms=now + LEASE_MS,
         ))
-        payload = connection.execute(select(inputs.c.payload).where(inputs.c.id == row["input_id"])).scalar_one()
+        # A correction is computed from its own revised payload; a run with no
+        # revision evaluates the original batch. Getting this wrong would make
+        # every correction publish the same result as the batch it corrects.
+        payload = connection.execute(
+            select(revisions.c.payload).where(revisions.c.run_id == row["id"])
+        ).scalar_one_or_none()
+        if payload is None:
+            payload = connection.execute(
+                select(inputs.c.payload).where(inputs.c.id == row["input_id"])
+            ).scalar_one()
         return row["id"], claim, row["actor"], payload
 
 
@@ -65,13 +74,47 @@ def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bo
         return True
 
 
+def publication(batch_id: str):
+    with engine.connect() as connection:
+        row = connection.execute(
+            select(*published.c, revisions.c.payload)
+            .select_from(published.outerjoin(revisions, published.c.revision_id == revisions.c.id))
+            .where(published.c.input_id == batch_id)
+        ).mappings().first()
+        if row is None:
+            return None
+        value = dict(row)
+        if value["revision_id"] is None:
+            value["payload"] = connection.execute(
+                select(inputs.c.payload).where(inputs.c.id == batch_id)
+            ).scalar_one()
+        else:
+            value["payload"] = connection.execute(
+                select(revisions.c.payload).where(revisions.c.id == value["revision_id"])
+            ).scalar_one()
+        return value
+
+
 def get_run(run_id: str):
     query = select(*public, results.c.evidence, results.c.checksum).select_from(
         runs.outerjoin(results, runs.c.id == results.c.run_id)
     ).where(runs.c.id == run_id)
     with engine.connect() as connection:
         row = connection.execute(query).mappings().first()
-        return dict(row) if row else None
+        if row is None:
+            return None
+        value = dict(row)
+        # The run's own evidence appears only when this run succeeded. The
+        # batch's currently published result is separate and is served from the
+        # last version that actually won, so an unfinished or failed correction
+        # does not replace what a query already returns.
+        revision = connection.execute(
+            select(revisions.c.id, revisions.c.revision_no, revisions.c.is_head)
+            .where(revisions.c.run_id == run_id)
+        ).mappings().first()
+        value["revision"] = dict(revision) if revision else None
+        value["published"] = publication(value["input_id"])
+        return value
 
 
 def list_runs(limit: int, offset: int):

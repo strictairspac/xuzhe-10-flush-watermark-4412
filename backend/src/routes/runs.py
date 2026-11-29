@@ -2,12 +2,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
-from src.constants import Status
 from src.repositories.batches import read_batch
 from src.repositories.runs import enqueue, get_run, list_runs
 from src.schemas.jobs import RunCreate
 from src.security.access import Actor, actor, can_write
-from src.services.evidence import make_export
+from src.services.evidence import make_publication_export
 from src.services.profile import describe
 
 
@@ -41,10 +40,18 @@ def detail(run_id: UUID):
 
 @router.get("/{run_id}/export", dependencies=[Depends(actor)])
 def export(run_id: UUID):
+    """Export what this run's batch currently serves, not this run's raw output.
+
+    Exporting a correction that has not finished (or that lost to a later
+    correction) returns the last published version for the batch instead of
+    failing, so the read side stays complete across a correction.
+    """
     run = require_run(run_id)
-    if run["status"] != Status.SUCCEEDED:
-        raise HTTPException(409, "Evidence is available after successful execution")
+    published = run["published"]
+    if published is None:
+        raise HTTPException(409, "No result has been published for this batch yet")
     return Response(
-        make_export(describe(), run), media_type="application/json",
+        make_publication_export(describe(), run["input_id"], published),
+        media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="{run_id}.json"'},
     )

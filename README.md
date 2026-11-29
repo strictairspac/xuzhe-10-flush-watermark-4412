@@ -57,6 +57,23 @@ API 网关 `http://127.0.0.1:18479`。直接后端端口为 `19479`，数据库�
 6. GET `/api/runs/{id}` 直到状态为 `succeeded`，检查证据。
 7. GET `/api/runs/{id}/export` 下载 JSON。管理员可以从 `/api/audit` 查到创建、排队和完成记录。
 
+### 修正版（修订与发布）
+
+交班批次填错时不改原批次，而是为同一批次受理一份修正版：
+
+- POST `/api/batches/{id}/revisions`，请求体 `{"data": <同批次格式>, "idempotency_key": "<可选>"}`。
+  受理时按批次加行锁分配递增的 `revision_no`，并自动创建一个只计算该修正版的执行任务。
+- GET `/api/batches/{id}/revisions` 列出全部修订；GET `/api/batches/{id}/revisions/{revision_id}` 读取单条。
+- GET `/api/batches/{id}/published` 返回当前对外提供的结果及其批次版本（`revision_no` 为 0 表示原批次）。
+- GET `/api/batches/{id}/published/export` 下载当前已发布结果。
+
+发布规则：
+
+1. 修正版未算完或失败时，`/published` 与导出仍返回上一次发布的完整结果；失败的任务不覆盖已发布结果。
+2. 同一批次并发受理多份修正时，只有**最后受理**（`revision_no` 最大）的那份能发布；各任务算完的先后不影响结果。
+3. 携带相同 `idempotency_key`（缺省时以请求体内容为键）重试原请求，只返回已有的修订与任务，不新增修订或任务。
+4. 任务算完但尚未发布时若中断，worker 恢复时按受理先后重新确认可发布的修订；`交班结果`、`revision_no`、`checksum` 与 `revision_id` 在同一事务中一起切换，查询不会读到半切换状态。
+
 ```json
 {
   "label": "交班验证",
@@ -123,7 +140,7 @@ API 网关 `http://127.0.0.1:18479`。直接后端端口为 `19479`，数据库�
 
 - `backend/src/domain/` 包含业务规格、输入、样本和机制实现。
 - `backend/src/routes/`、`services/`、`repositories/` 对应接口、执行和存取。
-- `backend/src/models.py` 定义用户、批次、任务、运行证据与审计表。
+- `backend/src/models.py` 定义用户、批次、修订、任务、运行证据、发布指针与审计表。
 - `backend/src/constants.py` 和 OpenAPI 定义角色与运行状态。任务状态依次为 queued、running、succeeded 或 failed。
 - `.env.example` 包含回环端口、数据库驱动、Redis 地址、JWT 与 seed 配置。
 - 开发时可以用 `docker compose up -d --build backend worker` 单独迭代 Python 服务。BI 或其他下游可读取导出的 JSON。

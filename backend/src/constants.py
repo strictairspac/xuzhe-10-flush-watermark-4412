@@ -16,8 +16,10 @@ class Status(StrEnum):
 
 class Action(StrEnum):
     NEW_INPUT = "input.created"
+    CORRECTION = "input.corrected"
     QUEUE = "run.queued"
     COMPLETE = "run.finished"
+    PUBLISH = "batch.published"
 
 
 WRITERS = frozenset({Role.ADMIN, Role.OPERATOR})
